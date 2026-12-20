@@ -21,6 +21,7 @@ declare namespace _ZoteroTypes {
       "localApiUrl": string;
       "localApiKey": string;
       "localApiType": string;
+      "parseTier": string;
       "localRouterConcurrency": number;
     };
   }

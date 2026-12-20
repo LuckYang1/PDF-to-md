@@ -12,4 +12,5 @@ pref("useLocalApi", false);
 pref("localApiUrl", "http://127.0.0.1:8002");
 pref("localApiKey", "");
 pref("localApiType", "router");
+pref("parseTier", "standard");
 pref("localRouterConcurrency", 2);
