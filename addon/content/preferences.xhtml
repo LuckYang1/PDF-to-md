@@ -110,6 +110,30 @@
     </hbox>
     <hbox align="center">
       <label
+        data-l10n-id="pref-parse-tier"
+        control="zotero-prefpane-__addonRef__-parse-tier"
+      />
+      <menulist
+        id="zotero-prefpane-__addonRef__-parse-tier"
+        native="true"
+        preference="parseTier"
+      >
+        <menupopup>
+          <menuitem data-l10n-id="pref-tier-flash" value="flash" />
+          <menuitem data-l10n-id="pref-tier-basic" value="basic" />
+          <menuitem data-l10n-id="pref-tier-standard" value="standard" />
+          <menuitem data-l10n-id="pref-tier-advanced" value="advanced" />
+        </menupopup>
+      </menulist>
+      <label
+        id="zotero-prefpane-__addonRef__-tier-status"
+        value=""
+        style="margin-left: 8px"
+      />
+    </hbox>
+    <description data-l10n-id="pref-tier-help"></description>
+    <hbox align="center">
+      <label
         data-l10n-id="pref-local-router-concurrency"
         control="zotero-prefpane-__addonRef__-local-router-concurrency"
       />

@@ -26,8 +26,9 @@ Conversion is powered by MinerU and supports three modes:
 - Token API: use `https://mineru.net/api/v4` after entering a MinerU API Token.
 - Light mode: use the MinerU light API when no token is configured and local API
   mode is disabled.
-- Local API: use MinerU 4.0 V1 API / Router to upload, parse, and download a
-  ZIP with images. The default Router address is `http://127.0.0.1:8002`.
+- Local API: use the MinerU V1 API / Router to upload, parse, and download a
+  ZIP with images. Works with both MinerU 4.0.x (parse/jobs) and 4.1+ (Tasks)
+  interfaces. The default Router address is `http://127.0.0.1:8002`.
 
 [Download latest XPI](https://github.com/LuckYang1/PDF-to-md/releases/latest/download/pdf-to-markdown.xpi)
 | [View Releases](https://github.com/LuckYang1/PDF-to-md/releases/latest)
@@ -49,6 +50,8 @@ Conversion is powered by MinerU and supports three modes:
   attachments.
 - Convert PDFs to Markdown with `Convert to Markdown (MinerU)`.
 - Convert PDFs to HTML with `Convert to HTML (MinerU)`.
+- Re-parse items that already have Markdown/HTML with a different parsing tier;
+  overwriting is confirmed first.
 - Choose a specific PDF when a Zotero item contains multiple PDF attachments.
 - Save conversion results back to the original Zotero item as attachments.
 - Keep Markdown image links usable by copying the companion `images/` folder.
@@ -141,7 +144,10 @@ Open `PDF to Markdown` in Zotero preferences:
 - `Model`: `vlm` or `pipeline`.
 - `Language`: default is `ch`; use `en` for English.
 - `Formula recognition`, `Table recognition`, and `Force OCR`: used by Token and
-  light modes. Local MinerU 4.0 uses the Standard tier.
+  light modes.
+- `Parse tier`: local API parsing tier (`flash`/`basic`/`standard`/`advanced`),
+  default `standard`. Supported tiers are auto-detected via `/v1/tiers` before
+  conversion; unsupported choices fall back to an available tier.
 - `Use local MinerU API`: when enabled, files are not uploaded to mineru.net.
 - `API URL`: Router default is `http://127.0.0.1:8002`; direct API is commonly
   `http://127.0.0.1:8000`. Use the remote host address for a remote deployment;

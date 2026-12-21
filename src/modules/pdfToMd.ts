@@ -19,6 +19,12 @@ type ZoteroWindow = _ZoteroTypes.MainWindow & {
 type ConvertOptions = {
   interactive: boolean;
   outputFormat: OutputFormat;
+  /** Per-run tier override (re-parse picker). */
+  tier?: string;
+  /** Re-parse mode: replace existing conversion outputs. */
+  replaceExisting?: boolean;
+  /** Pre-collected jobs (re-parse), skipping collection prompts. */
+  presetJobs?: ConversionJob[];
 };
 
 type Candidate = {
@@ -40,6 +46,10 @@ export type ConversionJob = {
   finished: boolean;
   saved: boolean;
   errMsg: string;
+  /** Effective MinerU parse tier for local API jobs. */
+  tier?: string;
+  /** Existing converted attachment to remove before re-import (re-parse). */
+  overwriteOf?: Zotero.Item | null;
 };
 
 type StatusBox = {
@@ -74,6 +84,9 @@ const LOCAL_ROUTER_TIMEOUT = 900000;
 const LOCAL_ROUTER_POLL = 5000;
 const ATTACHMENT_TAG = "#PDF2MD";
 const PARENT_TAG = "#PDF2MD-Converted";
+const PARSE_TIERS = ["flash", "basic", "standard", "advanced"];
+// MinerU's default tier-selection order when a tier is omitted.
+const TIER_DEFAULT_ORDER = ["standard", "basic", "flash", "advanced"];
 
 export class PDFToMarkdownService {
   private busy = false;
@@ -85,6 +98,8 @@ export class PDFToMarkdownService {
   private queueTotal = 0;
   private queueDone = 0;
   private enqueuedSignatures = new Set<string>();
+  private serverTiers: string[] | null = null;
+  private serverTiersUrl = "";
   private progressState: ProgressState = {
     headline: "",
     note: "",
@@ -192,6 +207,14 @@ export class PDFToMarkdownService {
     add("convert-html", "转换为 HTML (MinerU)", () =>
       this.convertSelectedItems(win, "html"),
     );
+    const reparseItem = add("reparse", "重新解析…", () =>
+      this.reparseSelectedItems(win),
+    );
+    popup.addEventListener("popupshowing", () => {
+      reparseItem.disabled = !this.hasReparseCandidate(
+        this.getSelectedItems(win),
+      );
+    });
     add("export", "导出附件", () => this.exportSelected(win, false));
     add("export-to", "导出附件到…", () => this.exportSelected(win, true));
 
@@ -218,6 +241,7 @@ export class PDFToMarkdownService {
   onPrefsLoad(win: Window): void {
     this.bindFolderPicker(win);
     this.bindLocalApiTest(win);
+    this.refreshTierStatus(win);
   }
 
   async convertSelectedItems(
@@ -237,7 +261,7 @@ export class PDFToMarkdownService {
     win: ZoteroWindow | null,
     opts: ConvertOptions,
   ): Promise<void> {
-    const signature = this.enqueueSignature(items, opts.outputFormat);
+    const signature = this.enqueueSignature(items, opts);
     if (this.enqueuedSignatures.has(signature)) {
       this.toast(["PDF2MD: 相同任务已在队列中"], 2000);
       return this.chain;
@@ -307,7 +331,13 @@ export class PDFToMarkdownService {
   private async runConversion(
     items: Zotero.Item[],
     win: ZoteroWindow | null,
-    { interactive, outputFormat }: ConvertOptions,
+    {
+      interactive,
+      outputFormat,
+      tier,
+      replaceExisting,
+      presetJobs,
+    }: ConvertOptions,
   ): Promise<void> {
     if (!addon.data.alive) return;
 
@@ -320,7 +350,11 @@ export class PDFToMarkdownService {
       light = !token;
     }
 
-    const { jobs, skipped } = await this.collectJobs(items, outputFormat);
+    const { jobs, skipped } = presetJobs?.length
+      ? { jobs: presetJobs, skipped: [] as string[] }
+      : replaceExisting
+        ? await this.collectReparseJobs(items)
+        : await this.collectJobs(items, outputFormat);
     if (skipped.length) this.log(`Skipped:\n  ${skipped.join("\n  ")}`);
     if (!jobs.length) {
       if (interactive)
@@ -330,9 +364,12 @@ export class PDFToMarkdownService {
 
     this.busy = true;
     try {
+      const runLabel = replaceExisting
+        ? "重新解析"
+        : outputFormat.toUpperCase();
       this.queueTotal = Math.max(this.queueTotal, this.queueDone + jobs.length);
       this.statusShow(
-        `PDF2MD ${outputFormat.toUpperCase()} ${this.queueDone}/${this.queueTotal}`,
+        `PDF2MD ${runLabel} ${this.queueDone}/${this.queueTotal}`,
       );
       this.statusTotal(this.queueTotal);
       this.statusDone(this.queueDone);
@@ -340,9 +377,19 @@ export class PDFToMarkdownService {
       this.statusCurrent(jobs[0], "等待中");
 
       const notes: string[] = [];
-      if (useLocal)
+      if (useLocal) {
         notes.push(`本地 API: ${String(getPref("localApiUrl") || "")}`);
-      else if (light) notes.push("轻量接口,未填写 Token (≤20 页)");
+        const supported = await this.detectServerTiers();
+        const effectiveTier = this.resolveTier(tier, supported);
+        for (const job of jobs) job.tier = effectiveTier;
+        notes.push(
+          `解析等级: ${effectiveTier}${
+            supported?.length
+              ? `（服务端支持: ${supported.join("/")}）`
+              : "（未能检测服务端档位）"
+          }`,
+        );
+      } else if (light) notes.push("轻量接口,未填写 Token (≤20 页)");
       if (skipped.length) notes.push(`已跳过 ${skipped.length} 个`);
       if (notes.length) this.statusNote(notes.join(" · "));
 
@@ -353,7 +400,7 @@ export class PDFToMarkdownService {
         this.statusDone(this.queueDone);
         this.statusQueued(0);
         this.statusHeadline(
-          `PDF2MD ${outputFormat.toUpperCase()} ${this.queueDone}/${this.queueTotal}`,
+          `PDF2MD ${runLabel} ${this.queueDone}/${this.queueTotal}`,
         );
       };
 
@@ -707,6 +754,174 @@ export class PDFToMarkdownService {
     job: ConversionJob,
     pollTimeout: number,
   ): Promise<void> {
+    // MinerU 4.1+ Tasks API, with legacy 4.0.x fallback.
+    try {
+      this.setLine(job, "上传中");
+      const apiUrl = this.localApiUrl();
+      const auth = this.localApiHeaders();
+      const bytes = await IOUtils.read(job.path);
+      const tier = this.jobTier(job);
+      const submit = await this.fetchWithTimeout(
+        `${apiUrl}/v1/tasks`,
+        {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            files: [
+              {
+                file_name: job.pdfName,
+                bytes: bytes.length,
+                sha256sum: this.sha256Hex(bytes),
+              },
+            ],
+            tier,
+            output_formats: ["default"],
+          }),
+        },
+        60000,
+      );
+      // No file has been uploaded at this point. An unsupported route can
+      // safely use the original 4.0.x workflow.
+      if (submit.status === 404 || submit.status === 405) {
+        return await this.processLocalV1Legacy(job, pollTimeout);
+      }
+      const readJSON = async (resp: Response) => {
+        let data: any;
+        try {
+          data = await resp.json();
+        } catch {
+          throw new Error(`MinerU HTTP ${resp.status}: invalid JSON`);
+        }
+        if (!resp.ok) {
+          const detail =
+            data?.error?.message ||
+            data?.detail?.message ||
+            data?.message ||
+            data?.error?.code ||
+            data?.detail;
+          throw new Error(
+            `MinerU HTTP ${resp.status}${
+              detail
+                ? `: ${
+                    typeof detail === "string" ? detail : JSON.stringify(detail)
+                  }`
+                : ""
+            }`,
+          );
+        }
+        return data;
+      };
+      const checkedURL = (value: string) => {
+        if (typeof value !== "string" || !value)
+          throw new Error("MinerU returned no transfer URL");
+        const target = new URL(value, `${apiUrl}/`);
+        const same = target.origin === new URL(apiUrl).origin;
+        if (
+          target.username ||
+          target.password ||
+          target.hash ||
+          (!same && target.protocol !== "https:")
+        ) {
+          throw new Error("MinerU returned an unsafe transfer URL");
+        }
+        return { url: target.href, headers: same ? auth : {} };
+      };
+      let result: any = await readJSON(submit);
+      const taskId = result?.task_id;
+      const file = result?.files?.[0];
+      const fileId = file?.file_id;
+      if (!taskId || !fileId || result.files.length !== 1)
+        throw new Error("MinerU returned an invalid task receipt");
+      let uploaded = false;
+      const uploadBytes = async (row: any) => {
+        if (uploaded || !row?.upload?.url) return;
+        const target = checkedURL(row.upload.url);
+        const headers = Object.fromEntries(
+          Object.entries(row.upload.headers || {}).filter(
+            ([k]) =>
+              !/^(authorization|cookie|host|proxy-authorization|content-length)$/i.test(
+                k,
+              ),
+          ),
+        );
+        const uploadResp = await this.fetchWithTimeout(
+          target.url,
+          {
+            method: "PUT",
+            headers: { ...headers, ...target.headers },
+            body: bytes,
+            redirect: "error",
+          },
+          600000,
+        );
+        if (!uploadResp.ok) await readJSON(uploadResp);
+        uploaded = true;
+      };
+      await uploadBytes(file);
+      this.setLine(job, "排队中");
+      const start = Date.now();
+      let parsed: any;
+      while (true) {
+        if (!addon.data.alive) throw new Error("插件已停止");
+        parsed = result?.files?.find((row: any) => row.file_id === fileId);
+        if (!parsed)
+          throw new Error("MinerU task response missing submitted file");
+        if (parsed.status === "completed") break;
+        if (
+          ["failed", "canceled", "cancelled"].includes(parsed.status) ||
+          ["failed", "canceled", "cancelled", "partial", "completed"].includes(
+            result.status,
+          )
+        ) {
+          const err = parsed.error || result.error;
+          throw new Error(
+            [err?.code, err?.message].filter(Boolean).join(": ") ||
+              `MinerU task ${parsed.status || result.status}`,
+          );
+        }
+        if (Date.now() - start > pollTimeout)
+          throw new Error(`MinerU Tasks API timed out (task_id: ${taskId})`);
+        if (parsed.status === "waiting-file" && !uploaded) {
+          // The server may hand out the upload URL later; keep polling.
+          await uploadBytes(parsed);
+          this.setLine(job, uploaded ? "排队中" : "等待上传");
+        } else {
+          this.setLine(job, parsed.status === "running" ? "解析中" : "排队中");
+        }
+        await Zotero.Promise.delay(5000);
+        result = await readJSON(
+          await this.fetchWithTimeout(
+            `${apiUrl}/v1/tasks/${encodeURIComponent(taskId)}`,
+            { method: "GET", headers: auth },
+            60000,
+          ),
+        );
+      }
+      this.setLine(job, "保存中");
+      const target = checkedURL(parsed.result_url);
+      const resp = await this.fetchWithTimeout(
+        target.url,
+        { method: "GET", headers: target.headers, redirect: "error" },
+        600000,
+      );
+      if (!resp.ok) throw new Error(`MinerU result ZIP HTTP ${resp.status}`);
+      if (this.responseLooksLikeJSON(resp))
+        throw new Error("MinerU returned JSON, expected ZIP");
+      await this.saveLocalZipResult(job, resp);
+      job.saved = true;
+      this.setLine(job, "完成", "done");
+    } catch (e) {
+      job.errMsg = this.errorMessage(e);
+      this.setLine(job, this.short(job.errMsg, 40), "error");
+    } finally {
+      job.finished = true;
+    }
+  }
+
+  private async processLocalV1Legacy(
+    job: ConversionJob,
+    pollTimeout: number,
+  ): Promise<void> {
     try {
       this.setLine(job, "上传中");
       const apiUrl = this.localApiUrl();
@@ -758,7 +973,7 @@ export class PDFToMarkdownService {
         headers: { ...auth, "Content-Type": "application/json" },
         body: JSON.stringify({
           files: [{ source: { type: "file_id", file_id: fileId } }],
-          tier: "standard",
+          tier: this.jobTier(job),
           output_formats: ["zip"],
         }),
       });
@@ -1011,6 +1226,9 @@ export class PDFToMarkdownService {
     tmpDir: string,
     cleanup = true,
   ): Promise<Zotero.Item> {
+    if (job.overwriteOf) {
+      await this.removePreviousOutput(job);
+    }
     const options: Record<string, any> = {
       file: filePath,
       contentType: job.contentType,
@@ -1233,7 +1451,20 @@ export class PDFToMarkdownService {
       } catch {}
       if (!data || typeof data !== "object")
         throw new Error("健康检查返回无效响应");
-      setStatus("V1 API 连接正常", true);
+      const tiers = await this.fetchServerTiers(apiUrl, key);
+      if (tiers?.length) {
+        this.serverTiers = tiers;
+        this.serverTiersUrl = apiUrl;
+        const cur = String(getPref("parseTier") || "standard").toLowerCase();
+        setStatus(
+          `V1 API 连接正常 · 支持档位: ${tiers.join(", ")}${
+            tiers.includes(cur) ? "" : `（当前档位 ${cur} 不受支持）`
+          }`,
+          true,
+        );
+      } else {
+        setStatus("V1 API 连接正常", true);
+      }
     } catch (e) {
       setStatus(`测试失败: ${this.errorMessage(e)}`, false);
     } finally {
@@ -1299,6 +1530,359 @@ export class PDFToMarkdownService {
     );
   }
 
+  async reparseSelectedItems(win: ZoteroWindow): Promise<void> {
+    const items = this.getSelectedItems(win);
+    if (!items.length) {
+      win.alert("未选择条目。");
+      return;
+    }
+    const { jobs, skipped } = await this.collectReparseJobs(items);
+    if (skipped.length) this.log(`Reparse skipped:\n  ${skipped.join("\n  ")}`);
+    if (!jobs.length) {
+      this.toast(
+        ["PDF2MD: 没有可重新解析的结果", "仅支持已生成 Markdown/HTML 的条目"],
+        5000,
+      );
+      return;
+    }
+    let tier: string | undefined;
+    if (getPref("useLocalApi")) {
+      const supported = await this.detectServerTiers();
+      const options = supported?.length
+        ? PARSE_TIERS.filter((t) => supported.includes(t))
+        : [...PARSE_TIERS];
+      const saved = String(getPref("parseTier") || "standard").toLowerCase();
+      const labels = options.map((t) => (t === saved ? `${t}（当前默认）` : t));
+      const sel = { value: Math.max(0, options.indexOf(saved)) };
+      if (
+        !Services.prompt.select(
+          win,
+          "重新解析",
+          `将为 ${jobs.length} 个转换结果重新解析。请选择解析档位:`,
+          labels,
+          sel,
+        )
+      )
+        return;
+      tier = options[sel.value];
+    }
+    const preview = jobs
+      .slice(0, 6)
+      .map((j) => `• ${j.outputName}`)
+      .join("\n");
+    const more = jobs.length > 6 ? `\n…共 ${jobs.length} 个` : "";
+    const ok = Services.prompt.confirm(
+      win,
+      "重新解析",
+      `将删除以下已有结果并重新生成:\n\n${preview}${more}\n\n是否继续？`,
+    );
+    if (!ok) return;
+    this.enqueueConvert(
+      jobs.map((j) => j.att),
+      win,
+      {
+        interactive: true,
+        outputFormat: jobs[0].outputFormat,
+        tier,
+        replaceExisting: true,
+        presetJobs: jobs,
+      },
+    );
+  }
+
+  private async collectReparseJobs(items: Zotero.Item[]): Promise<{
+    jobs: ConversionJob[];
+    skipped: string[];
+  }> {
+    const skipped: string[] = [];
+    const jobs: ConversionJob[] = [];
+    const seenOutputs = new Set<number>();
+    const outputs: Zotero.Item[] = [];
+    const pushOutput = (att: Zotero.Item | false | undefined) => {
+      if (!att || !att.isAttachment?.()) return;
+      if (!this.isConvertedOutput(att) || seenOutputs.has(att.id)) return;
+      seenOutputs.add(att.id);
+      outputs.push(att);
+    };
+    for (const item of items) {
+      if (item.isAttachment()) {
+        if (this.isConvertedOutput(item)) {
+          pushOutput(item);
+        } else if (this.isPDFAttachment(item)) {
+          const parent = item.parentItem;
+          if (!parent) {
+            skipped.push(`${this.label(item)}: 无父条目，无法定位来源 PDF`);
+            continue;
+          }
+          for (const id of parent.getAttachments())
+            pushOutput(Zotero.Items.get(id));
+        } else {
+          skipped.push(`${this.label(item)}: 不是 PDF 或转换结果附件`);
+        }
+      } else if (item.isRegularItem()) {
+        for (const id of item.getAttachments())
+          pushOutput(Zotero.Items.get(id));
+      } else {
+        skipped.push(`${this.label(item)}: 不可重新解析`);
+      }
+    }
+
+    for (const out of outputs) {
+      const parent = out.parentItem || null;
+      if (!parent) {
+        skipped.push(`${this.label(out)}: 转换结果无父条目，无法定位来源 PDF`);
+        continue;
+      }
+      const source = this.matchSourcePDF(parent, out);
+      if (!source) {
+        skipped.push(`${this.label(out)}: 找不到对应的来源 PDF`);
+        continue;
+      }
+      try {
+        const path = await source.getFilePathAsync();
+        if (!path) {
+          skipped.push(`${this.label(parent)}: PDF 不在本地磁盘`);
+          continue;
+        }
+        const pdfName = PathUtils.filename(path);
+        const outNameRaw = String(
+          out.attachmentFilename || out.getField("title") || "",
+        ).trim();
+        const outputFormat: OutputFormat = /\.html?$/i.test(outNameRaw)
+          ? "html"
+          : "markdown";
+        const outputName =
+          outNameRaw ||
+          this.outputName(
+            parent,
+            pdfName,
+            this.countParentPDFAttachments(parent) > 1,
+            outputFormat,
+          );
+        jobs.push({
+          att: source,
+          parent,
+          path,
+          pdfName,
+          outputName,
+          outputFormat,
+          contentType: outputFormat === "html" ? "text/html" : "text/markdown",
+          dataId: `L${source.libraryID}-${source.key || source.id}`,
+          progressKey: `${source.libraryID}-${source.id}-${outputFormat}-reparse`,
+          finished: false,
+          saved: false,
+          errMsg: "",
+          tier: undefined,
+          overwriteOf: out,
+        });
+      } catch (e) {
+        skipped.push(`${this.label(out)}: ${this.errorMessage(e)}`);
+      }
+    }
+    return { jobs, skipped };
+  }
+
+  private matchSourcePDF(
+    parent: Zotero.Item,
+    output: Zotero.Item,
+  ): Zotero.Item | null {
+    const pdfs = parent
+      .getAttachments()
+      .map((id) => Zotero.Items.get(id))
+      .filter((att) => this.isPDFAttachment(att));
+    if (!pdfs.length) return null;
+    const outName = String(
+      output.attachmentFilename || output.getField("title") || "",
+    );
+    const outStem = outName.replace(/\.(md|html?)$/i, "");
+    if (outStem) {
+      for (const pdf of pdfs) {
+        const pdfStem = String(pdf.attachmentFilename || "").replace(
+          /\.pdf$/i,
+          "",
+        );
+        if (!pdfStem) continue;
+        if (outStem === pdfStem || outStem.endsWith(` - ${pdfStem}`))
+          return pdf;
+      }
+    }
+    return pdfs.length === 1 ? pdfs[0] : null;
+  }
+
+  private isConvertedOutput(att?: Zotero.Item | false): boolean {
+    if (!att || !att.isAttachment?.()) return false;
+    try {
+      if (!att.hasTag?.(ATTACHMENT_TAG)) return false;
+    } catch {
+      return false;
+    }
+    const name = String(att.attachmentFilename || att.getField("title") || "");
+    if (/\.(md|html?)$/i.test(name)) return true;
+    const ct = String(att.attachmentContentType || "");
+    return ct === "text/markdown" || ct === "text/html";
+  }
+
+  private hasReparseCandidate(items: Zotero.Item[]): boolean {
+    return items.some((item) => {
+      if (item.isAttachment()) {
+        if (this.isConvertedOutput(item)) return !!item.parentItem;
+        if (!this.isPDFAttachment(item)) return false;
+        const parent = item.parentItem;
+        return (
+          !!parent &&
+          parent
+            .getAttachments()
+            .some((id) => this.isConvertedOutput(Zotero.Items.get(id)))
+        );
+      }
+      if (item.isRegularItem()) {
+        return item
+          .getAttachments()
+          .some((id) => this.isConvertedOutput(Zotero.Items.get(id)));
+      }
+      return false;
+    });
+  }
+
+  private jobTier(job: ConversionJob): string {
+    const tier = String(
+      job.tier || getPref("parseTier") || "standard",
+    ).toLowerCase();
+    return PARSE_TIERS.includes(tier) ? tier : "standard";
+  }
+
+  private resolveTier(override?: string, supported?: string[] | null): string {
+    const saved = String(getPref("parseTier") || "standard").toLowerCase();
+    let tier = String(override || saved || "standard").toLowerCase();
+    if (!PARSE_TIERS.includes(tier)) tier = "standard";
+    const available = supported?.length ? supported : null;
+    if (available && !available.includes(tier)) {
+      const fallback =
+        TIER_DEFAULT_ORDER.find((t) => available.includes(t)) || available[0];
+      this.log(`Tier "${tier}" unsupported by server; using "${fallback}"`);
+      this.toast(
+        [`PDF2MD: 服务端不支持 ${tier} 档位，已改用 ${fallback}`],
+        6000,
+      );
+      return fallback;
+    }
+    return tier;
+  }
+
+  private async detectServerTiers(): Promise<string[] | null> {
+    let apiUrl: string;
+    try {
+      apiUrl = this.localApiUrl();
+    } catch {
+      return null;
+    }
+    const tiers = await this.fetchServerTiers(
+      apiUrl,
+      String(getPref("localApiKey") || "").trim(),
+    );
+    if (tiers?.length) {
+      this.serverTiers = tiers;
+      this.serverTiersUrl = apiUrl;
+    }
+    return tiers;
+  }
+
+  private async fetchServerTiers(
+    apiUrl: string,
+    apiKey: string,
+  ): Promise<string[] | null> {
+    try {
+      const headers: Record<string, string> = apiKey
+        ? { Authorization: `Bearer ${apiKey}` }
+        : {};
+      const resp = await this.fetchWithTimeout(
+        `${apiUrl}/v1/tiers`,
+        { method: "GET", headers },
+        8000,
+      );
+      if (!resp.ok) return null;
+      const data: any = await resp.json();
+      return this.parseTiersResponse(data);
+    } catch (e) {
+      this.log(`Tier detection failed: ${this.errorMessage(e)}`);
+      return null;
+    }
+  }
+
+  private parseTiersResponse(data: any): string[] | null {
+    const rows: any[] = Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.tiers)
+        ? data.tiers
+        : [];
+    const out: string[] = [];
+    for (const row of rows) {
+      if (row && typeof row === "object" && row.available === false) continue;
+      const id = String(
+        typeof row === "string" ? row : row?.id || row?.tier || row?.name || "",
+      )
+        .toLowerCase()
+        .trim();
+      if (PARSE_TIERS.includes(id) && !out.includes(id)) out.push(id);
+    }
+    return out.length ? out : null;
+  }
+
+  private refreshTierStatus(win: Window): void {
+    const labelId = `zotero-prefpane-${config.addonRef}-tier-status`;
+    const label = win.document.getElementById(labelId);
+    if (!label || !getPref("useLocalApi")) return;
+    label.setAttribute("value", "检测服务端档位中…");
+    this.detectServerTiers().then((tiers) => {
+      const el = win.document.getElementById(labelId);
+      if (!el) return;
+      const cur = String(getPref("parseTier") || "standard").toLowerCase();
+      el.setAttribute(
+        "value",
+        tiers?.length
+          ? `服务端支持: ${tiers.join(", ")}${
+              tiers.includes(cur) ? "" : ` · 当前 ${cur} 不受支持`
+            }`
+          : "未能检测服务端档位",
+      );
+    });
+  }
+
+  private async removePreviousOutput(job: ConversionJob): Promise<void> {
+    const old = job.overwriteOf;
+    job.overwriteOf = null;
+    if (!old) return;
+    let oldPath = "";
+    try {
+      oldPath = String(old.getFilePath?.() || "");
+    } catch {}
+    try {
+      await old.eraseTx();
+      this.log(
+        `Re-parse: removed previous output ${
+          old.attachmentFilename || old.getField("title") || old.id
+        }`,
+      );
+    } catch (e) {
+      this.log(
+        `Re-parse: remove previous output failed: ${this.errorMessage(e)}`,
+      );
+    }
+    if (oldPath && job.outputFormat === "markdown") {
+      // Only Markdown outputs own the sibling images/ folder; an HTML
+      // re-parse must not delete images belonging to a Markdown sibling.
+      try {
+        const oldImages = PathUtils.join(PathUtils.parent(oldPath), "images");
+        if (await IOUtils.exists(oldImages)) {
+          await IOUtils.remove(oldImages, {
+            recursive: true,
+            ignoreAbsent: true,
+          });
+        }
+      } catch {}
+    }
+  }
+
   private hasProcessableSelection(items: Zotero.Item[]): boolean {
     return items.some((item) => {
       if (item.isAttachment()) return true;
@@ -1325,14 +1909,15 @@ export class PDFToMarkdownService {
     return Math.max(1, seen.size);
   }
 
-  private enqueueSignature(
-    items: Zotero.Item[],
-    outputFormat: OutputFormat,
-  ): string {
-    return `${outputFormat}:${items
+  private enqueueSignature(items: Zotero.Item[], opts: ConvertOptions): string {
+    const ids = items
       .map((item) => item.id)
       .sort((a, b) => a - b)
-      .join(",")}`;
+      .join(",");
+    const mode = opts.replaceExisting
+      ? `reparse:${opts.tier || ""}`
+      : opts.outputFormat;
+    return `${mode}:${ids}`;
   }
 
   private getSelectedItems(win: ZoteroWindow): Zotero.Item[] {
