@@ -25,7 +25,8 @@ Markdown 或 HTML，并支持导出附件文件。
 
 - Token API：填写 MinerU API Token 后走 `https://mineru.net/api/v4`。
 - 轻量模式：未填写 Token 且未启用本地 API 时使用 MinerU 轻量接口。
-- 本地 API：通过 MinerU 4.0 V1 API / Router 上传、解析并下载含图片的 ZIP。
+- 本地 API：通过 MinerU V1 API / Router 上传、解析并下载含图片的 ZIP，同时兼容
+  MinerU 4.0.x（parse/jobs）与 4.1+（Tasks）两代接口。
   默认 Router 地址为 `http://127.0.0.1:8002`。
 
 [下载最新版 XPI](https://github.com/LuckYang1/PDF-to-md/releases/latest/download/pdf-to-markdown.xpi)
@@ -47,6 +48,7 @@ Markdown 或 HTML，并支持导出附件文件。
 - 右键条目或 PDF 附件，通过 `PDF to Markdown` 子菜单执行操作。
 - 支持 `转换为 Markdown (MinerU)`。
 - 支持 `转换为 HTML (MinerU)`。
+- 支持 `重新解析`：对已生成 Markdown/HTML 的条目换用其他解析档位重新转换，覆盖前会询问。
 - 普通条目下有多个 PDF 时，会弹窗选择具体要解析的 PDF。
 - 转换结果作为 Zotero 附件保存到原条目下。
 - Markdown 结果会复制配套 `images/` 目录；导出附件时也会带出图片，
@@ -134,7 +136,8 @@ git push origin v0.1.2
 - `模型`：`vlm` 或 `pipeline`。
 - `语言`：默认 `ch`，英文可填 `en`。
 - `公式识别`、`表格识别`、`强制 OCR`：用于 Token 和轻量模式。
-  MinerU 4.0 本地 API 使用 Standard 档位。
+- `解析等级`：本地 API 的解析档位（`flash`/`basic`/`standard`/`advanced`），默认 `standard`；
+  转换前自动通过 `/v1/tiers` 检测服务端支持的档位，选择不受支持的档位时会改用可用档位。
 - `使用本地 MinerU API`：启用后不会上传到 mineru.net。
 - `API 地址`：Router 默认 `http://127.0.0.1:8002`，直连 API 通常为
   `http://127.0.0.1:8000`；远程部署应填写远程主机地址。地址末尾不含 `/v1`。
